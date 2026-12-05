@@ -460,6 +460,9 @@ fn build_context_full(
         blob_flights: crate::proxy_coalesce::InflightMap::new(),
         manifest_flights: crate::proxy_coalesce::InflightMap::new(),
         manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
+        npm_documents: Arc::new(crate::npm_document_cache::DocumentCache::new(
+            crate::npm_document_cache::DEFAULT_BUDGET_BYTES,
+        )),
         digest_store: Arc::new(crate::digest_quarantine::DigestStore::empty(&storage_path)),
         signer,
         leak_finders,

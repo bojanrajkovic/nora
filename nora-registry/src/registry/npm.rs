@@ -2470,6 +2470,81 @@ async fn packument_fresh(state: &AppState, key: &str) -> bool {
         .is_some_and(|meta| crate::cache_ttl::is_within_ttl(meta.modified, ttl))
 }
 
+/// What the in-memory document cache ([`crate::npm_document_cache`]) has for a metadata request.
+enum CachedDocument {
+    /// The body [`upstream_metadata`] would build for the stored copy, which is still trusted
+    /// and fresh.
+    Hit(crate::npm_document_cache::Served),
+    /// No usable entry. `pin` names the stored bytes as they were before the body was read: the
+    /// body built from that read is kept under it.
+    Miss { pin: String },
+    /// Not cached: no stored copy with a hash pin to check an entry against, or an internal
+    /// package.
+    Bypass,
+}
+
+/// Look up `cache_key` in the document cache. It reads no body: a hit costs the pin, the trust
+/// check and the freshness check that the path without the cache also makes.
+///
+/// An internal package is never cached. Its copy is never revalidated, so an entry would
+/// outlive a store that can no longer read or verify the copy, which must answer 503 or 500.
+/// A public package's entry ends with its TTL, when the copy is read again.
+async fn cached_document(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    name: &str,
+    cache_key: &str,
+    document: Document,
+) -> CachedDocument {
+    use crate::metrics::NPM_DOCUMENT_CACHE_TOTAL;
+
+    let pin = match is_internal(state, name) {
+        true => None,
+        false => state.storage.pin(cache_key).await,
+    };
+    let Some(pin) = pin else {
+        NPM_DOCUMENT_CACHE_TOTAL
+            .with_label_values(&["bypass"])
+            .inc();
+        return CachedDocument::Bypass;
+    };
+    let form = document_form(headers, document);
+    if let Some(served) = state.npm_documents.get(cache_key, form, &pin) {
+        if cached_copy_trusted(state, path, cache_key, name, None).await
+            && packument_fresh(state, cache_key).await
+        {
+            NPM_DOCUMENT_CACHE_TOTAL.with_label_values(&["hit"]).inc();
+            return CachedDocument::Hit(served);
+        }
+    }
+    NPM_DOCUMENT_CACHE_TOTAL.with_label_values(&["miss"]).inc();
+    CachedDocument::Miss { pin }
+}
+
+/// Keep a body [`upstream_metadata`] built from a copy it serves as it is, under the pin read
+/// before that copy was. A write since then leaves a different pin, and the body is not kept.
+async fn keep_document(
+    state: &AppState,
+    headers: &HeaderMap,
+    cache_key: &str,
+    document: Document,
+    pin: &str,
+    body: &Bytes,
+    content_type: &'static str,
+) {
+    if state.storage.pin(cache_key).await.as_deref() != Some(pin) {
+        return;
+    }
+    let served = crate::npm_document_cache::Served {
+        body: body.clone(),
+        content_type,
+    };
+    state
+        .npm_documents
+        .insert(cache_key, document_form(headers, document), pin, served);
+}
+
 /// A packument or version manifest of a package NORA has not published: from its cache under
 /// `npm/<name>/upstream/` (or, until that is written, what an older release cached), revalidated
 /// after the metadata TTL, else fetched from the upstream and cached. A packument's versions are
@@ -2482,6 +2557,15 @@ async fn upstream_metadata(
     cache_key: &str,
     document: Document,
 ) -> Response {
+    // Asked before any read: a body built from the read below is newer than or the same as the
+    // bytes this pin names, so it is never kept under a pin of bytes it was not built from.
+    let pin = match cached_document(state, headers, path, name, cache_key, document).await {
+        CachedDocument::Hit(served) => {
+            return served_metadata_response(served.body, served.content_type)
+        }
+        CachedDocument::Miss { pin } => Some(pin),
+        CachedDocument::Bypass => None,
+    };
     let legacy_key = legacy_cache_key(path);
     // The validators are read before the body: a 304 is asked with these, and the body held is
     // confirmed only while they still describe the stored copy (#1064).
@@ -2528,10 +2612,23 @@ async fn upstream_metadata(
         if fresh_on_nora || (on_nora && internal) {
             let (served, _) =
                 served_copy(state, path, data, on_nora, &|file: &str| claims.holds(file));
-            return match served {
-                Some(data) => metadata_response(headers, document, data),
-                None => StatusCode::NOT_FOUND.into_response(),
+            let Some(data) = served else {
+                return StatusCode::NOT_FOUND.into_response();
             };
+            let (body, content_type) = metadata_body(headers, document, data);
+            if let Some(pin) = pin.filter(|_| from_key == cache_key) {
+                keep_document(
+                    state,
+                    headers,
+                    cache_key,
+                    document,
+                    &pin,
+                    &body,
+                    content_type,
+                )
+                .await;
+            }
+            return served_metadata_response(body, content_type);
         }
         // The body already read: a 304 serves it, rather than reading the same object again (#1064).
         let seed_body = data.clone();
@@ -4026,7 +4123,20 @@ fn metadata_body(headers: &HeaderMap, document: Document, data: Bytes) -> (Bytes
 
 fn metadata_response(headers: &HeaderMap, document: Document, data: Bytes) -> Response {
     let (body, content_type) = metadata_body(headers, document, data);
+    served_metadata_response(body, content_type)
+}
 
+/// The form [`metadata_body`] answers `headers` with, for the document cache's key.
+fn document_form(headers: &HeaderMap, document: Document) -> crate::npm_document_cache::Form {
+    if document == Document::Packument && wants_install_v1(headers) {
+        crate::npm_document_cache::Form::Abbreviated
+    } else {
+        crate::npm_document_cache::Form::Full
+    }
+}
+
+/// A metadata response for a body [`metadata_body`] already built.
+fn served_metadata_response(body: Bytes, content_type: &'static str) -> Response {
     (
         StatusCode::OK,
         [
@@ -17332,5 +17442,153 @@ mod meta_writes_tests {
                 "{key} is not under {name}'s lock"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod document_cache {
+    use super::*;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send_with_headers};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PACKUMENT: &str = "npm/testpkg/upstream/packument.json";
+    const INSTALL_V1: &str = "application/vnd.npm.install-v1+json";
+
+    async fn upstream() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "testpkg",
+                "dist-tags": { "latest": "1.0.0" },
+                "readme": "dropped from the abbreviated form",
+                "versions": { "1.0.0": {
+                    "name": "testpkg",
+                    "version": "1.0.0",
+                    "dist": { "tarball": format!("{}/testpkg/-/testpkg-1.0.0.tgz", server.uri()) }
+                }}
+            })))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn get(
+        ctx: &crate::test_helpers::TestContext,
+        accept: &str,
+    ) -> (String, axum::body::Bytes) {
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg",
+            vec![("accept", accept)],
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        (content_type, body_bytes(resp).await)
+    }
+
+    /// The bytes on disk under `key`, changed behind the store's back: its pin still names the
+    /// old bytes, so only a request that reads the object can see the change.
+    fn tamper(ctx: &crate::test_helpers::TestContext, key: &str) {
+        std::fs::write(ctx._tempdir.path().join(key), b"{\"tampered\":true}").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fresh_copy_is_served_from_memory_after_the_first_request() {
+        let server = upstream().await;
+        let ctx = create_test_context_with_config(|cfg| cfg.npm.proxy = Some(server.uri()));
+        // The first request fetches and stores the copy; the second builds the body and keeps it.
+        let (_, fetched) = get(&ctx, "application/json").await;
+        ctx.state.cache_writes.settled().await;
+        let (_, built) = get(&ctx, "application/json").await;
+        assert_eq!(ctx.state.npm_documents.len(), 1);
+        assert_eq!(fetched, built);
+
+        tamper(&ctx, PACKUMENT);
+        let (content_type, served) = get(&ctx, "application/json").await;
+        assert_eq!(content_type, "application/json");
+        assert_eq!(served, built, "a hit does not read the stored object");
+    }
+
+    #[tokio::test]
+    async fn a_write_to_the_key_retires_the_entry() {
+        let server = upstream().await;
+        let ctx = create_test_context_with_config(|cfg| cfg.npm.proxy = Some(server.uri()));
+        get(&ctx, "application/json").await;
+        ctx.state.cache_writes.settled().await;
+        let (_, built) = get(&ctx, "application/json").await;
+
+        let stored = ctx.state.storage.get(PACKUMENT).await.unwrap();
+        let rewritten = String::from_utf8(stored.to_vec())
+            .unwrap()
+            .replace("1.0.0", "1.0.1");
+        ctx.state
+            .storage
+            .put(PACKUMENT, rewritten.as_bytes())
+            .await
+            .unwrap();
+
+        let (_, served) = get(&ctx, "application/json").await;
+        assert_ne!(served, built);
+        assert!(std::str::from_utf8(&served).unwrap().contains("1.0.1"));
+    }
+
+    #[tokio::test]
+    async fn the_full_and_abbreviated_forms_are_kept_apart() {
+        let server = upstream().await;
+        let ctx = create_test_context_with_config(|cfg| cfg.npm.proxy = Some(server.uri()));
+        get(&ctx, "application/json").await;
+        ctx.state.cache_writes.settled().await;
+        let (_, full) = get(&ctx, "application/json").await;
+        let (abbreviated_type, abbreviated) = get(&ctx, INSTALL_V1).await;
+        assert_eq!(ctx.state.npm_documents.len(), 2);
+
+        tamper(&ctx, PACKUMENT);
+        let (full_type, full_hit) = get(&ctx, "application/json").await;
+        let (short_type, short_hit) = get(&ctx, INSTALL_V1).await;
+        assert_eq!(full_type, "application/json");
+        assert_eq!(full_hit, full);
+        assert_eq!(short_type, abbreviated_type);
+        assert_eq!(short_type, NPM_INSTALL_V1);
+        assert_eq!(short_hit, abbreviated);
+        assert!(!std::str::from_utf8(&short_hit).unwrap().contains("readme"));
+    }
+
+    #[tokio::test]
+    async fn a_stale_copy_is_not_served_from_memory() {
+        let server = upstream().await;
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.npm.proxy = Some(server.uri());
+            cfg.npm.metadata_ttl = 0;
+        });
+        get(&ctx, "application/json").await;
+        ctx.state.cache_writes.settled().await;
+        get(&ctx, "application/json").await;
+        assert_eq!(
+            ctx.state.npm_documents.len(),
+            0,
+            "a copy past its TTL goes to the upstream, not to the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_keep_one_entry() {
+        let server = upstream().await;
+        let ctx = create_test_context_with_config(|cfg| cfg.npm.proxy = Some(server.uri()));
+        get(&ctx, "application/json").await;
+        ctx.state.cache_writes.settled().await;
+
+        let bodies = futures::future::join_all((0..20).map(|_| get(&ctx, INSTALL_V1))).await;
+        assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(ctx.state.npm_documents.len(), 1);
     }
 }

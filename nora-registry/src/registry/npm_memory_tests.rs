@@ -36,6 +36,9 @@ const PEAK_FACTOR: u64 = 3;
 /// The same bound for the full form, in tenths of the stored document: it is served as it is
 /// stored, so one read of it and no copy, with room for the rest of the request.
 const FULL_PEAK_TENTHS: u64 = 15;
+/// A request answered from the in-memory document cache shares the kept body: its peak stays
+/// under this fraction of the stored document.
+const KEPT_PEAK_DIVISOR: u64 = 100;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -256,6 +259,8 @@ fn a_cached_packument_is_served_within_three_times_its_size() {
             // one shares (metric families, lazily built clients).
             let warm = rt.block_on(get_packument(&ctx, accept));
             assert_eq!(warm.status, StatusCode::OK);
+            // Measured is the request that builds the body: the warm one kept it.
+            ctx.state.npm_documents.clear();
             let (served, info) = measured(&rt, &ctx, accept);
             assert_eq!(served.status, StatusCode::OK, "{store:?} {accept:?}");
             assert_eq!(served.body, warm.body, "{store:?} {accept:?}");
@@ -281,6 +286,19 @@ fn a_cached_packument_is_served_within_three_times_its_size() {
             if info.bytes_max > bound {
                 over.push(format!("{line} > {bound} B"));
             }
+
+            // The next request is answered from the kept body: no read, no copy of the document.
+            let (kept, info) = measured(&rt, &ctx, accept);
+            assert_eq!(kept.body, warm.body, "{store:?} {accept:?}");
+            let line = format!(
+                "{store:?} {:<10} kept, peak {} B",
+                accept.map_or("full", |_| "install-v1"),
+                info.bytes_max
+            );
+            eprintln!("{line}");
+            if info.bytes_max > size / KEPT_PEAK_DIVISOR {
+                over.push(format!("{line} > 1/{KEPT_PEAK_DIVISOR} of {size} B"));
+            }
         }
     }
     assert!(
@@ -291,7 +309,8 @@ fn a_cached_packument_is_served_within_three_times_its_size() {
 }
 
 /// The storage round-trips of a request for a cached packument, full and abbreviated: no more
-/// than before #1305.
+/// than before #1305 for the request that builds the body, and no read of the document for the
+/// one answered from the body kept.
 #[test]
 fn a_cached_packument_costs_the_same_round_trips() {
     let rt = runtime();
@@ -305,14 +324,16 @@ fn a_cached_packument_costs_the_same_round_trips() {
     rt.block_on(cache_as_fetched(&ctx, &synthetic_packument(64 * 1024)));
     let mut seen = Vec::new();
     for accept in [None, Some(INSTALL_V1)] {
-        ops.reset();
-        let served = rt.block_on(get_packument(&ctx, accept));
-        assert_eq!(served.status, StatusCode::OK);
-        seen.push(format!(
-            "{}: {:?}",
-            accept.map_or("full", |_| "install-v1"),
-            ops.snapshot()
-        ));
+        for request in ["built", "kept"] {
+            ops.reset();
+            let served = rt.block_on(get_packument(&ctx, accept));
+            assert_eq!(served.status, StatusCode::OK);
+            seen.push(format!(
+                "{} {request}: {:?}",
+                accept.map_or("full", |_| "install-v1"),
+                ops.snapshot()
+            ));
+        }
     }
     insta::assert_snapshot!("npm_cached_packument_round_trips", seen.join("\n"));
 }
