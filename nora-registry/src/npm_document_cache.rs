@@ -26,14 +26,17 @@
 //! their TTL, are not cached.
 //!
 //! The body is built where it always was, on the request that read the copy; the cache only
-//! keeps it. Requests that miss at the same moment each build their own, until one is kept.
+//! keeps it. Requests that miss at the same moment wait on the first one through `flights`
+//! and serve its answer (`registry::npm::upstream_metadata`).
 
+use crate::proxy_coalesce::InflightMap;
 use axum::body::Bytes;
 use lru::LruCache;
 use parking_lot::Mutex;
 
-/// The default budget: the abbreviated documents of a few thousand packages.
-pub(crate) const DEFAULT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// The default budget. A CI fleet installing a few large lockfiles filled 256 MiB within a
+/// minute.
+pub(crate) const DEFAULT_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 
 /// Which form of a document a request is answered with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,6 +67,8 @@ struct Entries {
 pub(crate) struct DocumentCache {
     entries: Mutex<Entries>,
     budget: usize,
+    /// Misses in flight, by storage key and form: concurrent misses run the read path once.
+    pub(crate) flights: InflightMap<Served>,
 }
 
 impl DocumentCache {
@@ -74,6 +79,7 @@ impl DocumentCache {
                 bytes: 0,
             }),
             budget,
+            flights: InflightMap::new(),
         }
     }
 
