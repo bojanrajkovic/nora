@@ -225,6 +225,7 @@ fn build_context_full(
             serve_stale: true,
             revalidate: true,
             import_embedded: Vec::new(),
+            document_cache_mb: 512,
         },
         pypi: PypiConfig {
             enabled: true,

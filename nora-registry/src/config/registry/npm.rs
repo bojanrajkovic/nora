@@ -39,6 +39,15 @@ pub struct NpmConfig {
     /// ENV: NORA_NPM_IMPORT_EMBEDDED (comma-separated names).
     #[serde(default)]
     pub import_embedded: Vec<String>,
+    /// MiB of served metadata documents kept in memory (`npm_document_cache`). Size it to
+    /// hold every packument a CI burst names: an evicted document is rebuilt, holding its
+    /// full copy in memory, on its next request. ENV: NORA_NPM_DOCUMENT_CACHE_MB.
+    #[serde(default = "default_document_cache_mb")]
+    pub document_cache_mb: usize,
+}
+
+fn default_document_cache_mb() -> usize {
+    crate::npm_document_cache::DEFAULT_BUDGET_BYTES / (1024 * 1024)
 }
 
 /// One npm upstream: a bare URL, or a table with scopes and a credential.
@@ -171,6 +180,7 @@ impl Default for NpmConfig {
             serve_stale: true,
             revalidate: true,
             import_embedded: Vec::new(),
+            document_cache_mb: default_document_cache_mb(),
         }
     }
 }
@@ -311,6 +321,13 @@ impl NpmConfig {
         if let Ok(val) = env::var("NORA_NPM_METADATA_TTL") {
             super::super::parse_env_warn("NORA_NPM_METADATA_TTL", &val, &mut self.metadata_ttl);
         }
+        if let Ok(val) = env::var("NORA_NPM_DOCUMENT_CACHE_MB") {
+            super::super::parse_env_warn(
+                "NORA_NPM_DOCUMENT_CACHE_MB",
+                &val,
+                &mut self.document_cache_mb,
+            );
+        }
         if let Ok(val) = env::var("NORA_NPM_SERVE_STALE") {
             self.serve_stale = !matches!(val.as_str(), "false" | "0");
         }
@@ -366,6 +383,13 @@ mod tests {
     fn header(up: &NpmUpstream<'_>) -> Option<String> {
         up.auth
             .map(|a| a.header_value().unwrap().to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn document_cache_mb_defaults_to_512_and_reads_toml() {
+        assert_eq!(parse("enabled = true").document_cache_mb, 512);
+        assert_eq!(NpmConfig::default().document_cache_mb, 512);
+        assert_eq!(parse("document_cache_mb = 2048").document_cache_mb, 2048);
     }
 
     #[test]

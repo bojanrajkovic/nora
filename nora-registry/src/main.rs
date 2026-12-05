@@ -3704,6 +3704,7 @@ async fn run_server(
     let signer = build_signer(&config, &enabled_registries)?;
 
     let (tasks, maintenance) = supervision(&config.server);
+    let npm_document_budget = config.npm.document_cache_mb.saturating_mul(1024 * 1024);
     let state = AppState {
         storage,
         config: Arc::new(config),
@@ -3732,9 +3733,7 @@ async fn run_server(
         blob_flights: proxy_coalesce::InflightMap::new(),
         manifest_flights: proxy_coalesce::InflightMap::new(),
         manifest_misses: Arc::new(registry::docker::MissCache::default()),
-        npm_documents: Arc::new(npm_document_cache::DocumentCache::new(
-            npm_document_cache::DEFAULT_BUDGET_BYTES,
-        )),
+        npm_documents: Arc::new(npm_document_cache::DocumentCache::new(npm_document_budget)),
         digest_store,
         signer,
         leak_finders,
