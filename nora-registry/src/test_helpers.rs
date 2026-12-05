@@ -678,6 +678,8 @@ impl OpCounts {
 pub struct OpCountingBackend {
     inner: crate::storage::ObjectStorage,
     counts: Arc<OpCounts>,
+    /// How long each `get` waits before it reads, as a round-trip to a real store does.
+    get_delay: std::time::Duration,
 }
 
 /// An in-memory object-store [`Storage`] whose backend round-trips are counted.
@@ -685,12 +687,19 @@ pub struct OpCountingBackend {
 /// Used by the index-cost tests: an index or metadata response must cost the same
 /// number of round-trips whether it lists 1 item or 100.
 pub fn op_counting_storage() -> (Storage, Arc<OpCounts>) {
+    op_counting_storage_with_get_delay(std::time::Duration::ZERO)
+}
+
+/// [`op_counting_storage`] whose every `get` first waits `delay`. The in-memory store answers
+/// without yielding, so concurrent requests never overlap on it; the wait makes them.
+pub fn op_counting_storage_with_get_delay(delay: std::time::Duration) -> (Storage, Arc<OpCounts>) {
     let counts = Arc::new(OpCounts::default());
     // As a store whose conditional create holds, as the in-memory one's does.
     let backend = OpCountingBackend {
         inner: crate::storage::ObjectStorage::in_memory()
             .with_conditional_create(crate::storage::ConditionalCreate::Known),
         counts: Arc::clone(&counts),
+        get_delay: delay,
     };
     (Storage::from_backend(Arc::new(backend)), counts)
 }
@@ -719,6 +728,9 @@ impl crate::storage::StorageBackend for OpCountingBackend {
 
     async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
         self.counts.hit("get");
+        if !self.get_delay.is_zero() {
+            tokio::time::sleep(self.get_delay).await;
+        }
         self.inner.get(key).await
     }
 

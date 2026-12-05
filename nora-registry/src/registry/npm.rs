@@ -2537,9 +2537,9 @@ enum CachedDocument {
     /// No usable entry. `pin` names the stored bytes as they were before the body was read: the
     /// body built from that read is kept under it.
     Miss { pin: String },
-    /// Not cached: no stored copy with a hash pin to check an entry against, or an internal
-    /// package.
-    Bypass,
+    /// Not cached: an internal package, or no stored copy with a hash pin to check an entry
+    /// against.
+    Bypass { internal: bool },
 }
 
 /// Look up `cache_key` in the document cache. It reads no body: a hit costs the pin, the trust
@@ -2558,7 +2558,8 @@ async fn cached_document(
 ) -> CachedDocument {
     use crate::metrics::NPM_DOCUMENT_CACHE_TOTAL;
 
-    let pin = match is_internal(state, name) {
+    let internal = is_internal(state, name);
+    let pin = match internal {
         true => None,
         false => state.storage.pin(cache_key).await,
     };
@@ -2566,7 +2567,7 @@ async fn cached_document(
         NPM_DOCUMENT_CACHE_TOTAL
             .with_label_values(&["bypass"])
             .inc();
-        return CachedDocument::Bypass;
+        return CachedDocument::Bypass { internal };
     };
     let form = document_form(headers, document);
     if let Some(served) = state.npm_documents.get(cache_key, form, &pin) {
@@ -2607,10 +2608,20 @@ async fn keep_document(
         .insert(cache_key, document_form(headers, document), pin, served);
 }
 
+/// The `Cache-Control` of a metadata response served fresh ([`served_metadata_response`]).
+const METADATA_CACHE_CONTROL: &str = "public, max-age=60, must-revalidate";
+
 /// A packument or version manifest of a package NORA has not published: from its cache under
 /// `npm/<name>/upstream/` (or, until that is written, what an older release cached), revalidated
 /// after the metadata TTL, else fetched from the upstream and cached. A packument's versions are
 /// recorded in the first-seen ledger, and only a packument is served abbreviated.
+///
+/// A fresh copy's body comes from the in-memory document cache. Requests that miss it at the
+/// same time, for one document in one form, run [`upstream_metadata_read`] once: the first
+/// leads, and the rest serve the body it answered with, when it is one any of them would get
+/// (a fresh 200, see [`shareable_metadata`]). Otherwise each runs the path itself, as before.
+/// Without this, a CI fleet arriving on an empty cache, or on a packument whose TTL just
+/// ended, built one copy of the document per request.
 async fn upstream_metadata(
     state: &AppState,
     headers: &HeaderMap,
@@ -2621,13 +2632,103 @@ async fn upstream_metadata(
 ) -> Response {
     // Asked before any read: a body built from the read below is newer than or the same as the
     // bytes this pin names, so it is never kept under a pin of bytes it was not built from.
-    let pin = match cached_document(state, headers, path, name, cache_key, document).await {
-        CachedDocument::Hit(served) => {
-            return served_metadata_response(served.body, served.content_type)
-        }
-        CachedDocument::Miss { pin } => Some(pin),
-        CachedDocument::Bypass => None,
+    let (pin, internal) =
+        match cached_document(state, headers, path, name, cache_key, document).await {
+            CachedDocument::Hit(served) => {
+                return served_metadata_response(served.body, served.content_type)
+            }
+            CachedDocument::Miss { pin } => (Some(pin), false),
+            CachedDocument::Bypass { internal } => (None, internal),
+        };
+    let read =
+        || upstream_metadata_read(state, headers, path, name, cache_key, document, pin.clone());
+    if internal || !state.config.server.proxy_coalesce {
+        return read().await;
+    }
+
+    let flight = format!("{cache_key}\0{:?}", document_form(headers, document));
+    let budget = crate::proxy_coalesce::follower_budget(state.config.npm.proxy_timeout);
+    // The response of whichever caller ran the path here: the leader, or a follower whose
+    // leader had nothing to share.
+    let own = parking_lot::Mutex::new(None);
+    let shared = state
+        .npm_documents
+        .flights
+        .coalesced(&flight, "npm", budget, || async {
+            let (response, served) = shareable_metadata(read().await).await;
+            *own.lock() = Some(response);
+            served
+        })
+        .await;
+    if let Some(response) = own.into_inner() {
+        return response;
+    }
+    match shared {
+        Some(served) => served_metadata_response(served.body, served.content_type),
+        // Unreachable: a caller that got no value ran the path and kept its response.
+        None => read().await,
+    }
+}
+
+/// The body of `response` to share with requests waiting on it, when it is a fresh metadata
+/// answer any of them would get: 200, served with [`METADATA_CACHE_CONTROL`], in a form
+/// [`metadata_body`] produces. A stale copy (`x-nora-stale`), an error or a 404 is not shared.
+/// The response comes back whole either way.
+async fn shareable_metadata(
+    response: Response,
+) -> (Response, Option<crate::npm_document_cache::Served>) {
+    let Some(content_type) = shareable_content_type(&response) else {
+        return (response, None);
     };
+    let (parts, body) = response.into_parts();
+    match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => {
+            let served = crate::npm_document_cache::Served {
+                body: bytes.clone(),
+                content_type,
+            };
+            (
+                Response::from_parts(parts, axum::body::Body::from(bytes)),
+                Some(served),
+            )
+        }
+        // The body is built in memory; it cannot fail to collect, but if it did there is
+        // nothing left to answer with.
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR.into_response(), None),
+    }
+}
+
+/// The `Content-Type` of `response` when [`shareable_metadata`] may share it.
+fn shareable_content_type(response: &Response) -> Option<&'static str> {
+    let header_is = |name: header::HeaderName, value: &str| {
+        response.headers().get(name).and_then(|v| v.to_str().ok()) == Some(value)
+    };
+    if response.status() != StatusCode::OK
+        || !header_is(header::CACHE_CONTROL, METADATA_CACHE_CONTROL)
+        || response.headers().contains_key("x-nora-stale")
+    {
+        return None;
+    }
+    if header_is(header::CONTENT_TYPE, NPM_INSTALL_V1) {
+        Some(NPM_INSTALL_V1)
+    } else if header_is(header::CONTENT_TYPE, "application/json") {
+        Some("application/json")
+    } else {
+        None
+    }
+}
+
+/// [`upstream_metadata`] after the document cache: read the stored copy, revalidate or fetch
+/// it, and answer. A copy served as it is gets its body kept under `pin`.
+async fn upstream_metadata_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    name: &str,
+    cache_key: &str,
+    document: Document,
+    pin: Option<String>,
+) -> Response {
     let legacy_key = legacy_cache_key(path);
     // The validators are read before the body: a 304 is asked with these, and the body held is
     // confirmed only while they still describe the stored copy (#1064).
@@ -4264,7 +4365,7 @@ fn served_metadata_response(body: Bytes, content_type: &'static str) -> Response
             (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
             (
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=60, must-revalidate"),
+                HeaderValue::from_static(METADATA_CACHE_CONTROL),
             ),
             (header::VARY, HeaderValue::from_static("Accept")),
         ],
@@ -11253,7 +11354,7 @@ mod published_and_upstream_keys {
                 "handle_request",
                 "packument_key_for_reading",
                 "trusted_copy",
-                "upstream_metadata",
+                "upstream_metadata_read",
             ]
         );
     }
@@ -17946,5 +18047,39 @@ mod document_cache {
         let bodies = futures::future::join_all((0..20).map(|_| get(&ctx, INSTALL_V1))).await;
         assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
         assert_eq!(ctx.state.npm_documents.len(), 1);
+    }
+
+    /// Twenty requests arriving on an empty cache read the stored copy once between them: the
+    /// first runs the read path, the rest serve the body it answered with.
+    #[tokio::test]
+    async fn concurrent_misses_read_the_copy_once() {
+        use crate::test_helpers::{
+            create_test_context_with_storage_and_config, op_counting_storage_with_get_delay,
+        };
+
+        let server = upstream().await;
+        let (storage, ops) = op_counting_storage_with_get_delay(Duration::from_millis(20));
+        let ctx = create_test_context_with_storage_and_config(storage, |cfg| {
+            cfg.npm.proxy = Some(server.uri());
+        });
+        get(&ctx, "application/json").await;
+        ctx.state.cache_writes.settled().await;
+        // One request on its own, for the reads a request that builds the body makes.
+        ctx.state.npm_documents.clear();
+        ops.reset();
+        let (_, alone) = get(&ctx, INSTALL_V1).await;
+        let one_build = ops.snapshot()["get"];
+
+        ctx.state.npm_documents.clear();
+        ops.reset();
+        let bodies = futures::future::join_all((0..20).map(|_| get(&ctx, INSTALL_V1))).await;
+        assert!(bodies.iter().all(|(_, body)| *body == alone));
+        // Every request reads one small object before the metadata path; only the leader reads
+        // the copy and its sidecars. Twenty reading the copy would cost twenty builds.
+        let gets = ops.snapshot()["get"];
+        assert!(
+            gets <= one_build + 19,
+            "{gets} reads for twenty requests; one build reads {one_build}"
+        );
     }
 }
