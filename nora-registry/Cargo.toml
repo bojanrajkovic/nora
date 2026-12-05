@@ -73,6 +73,8 @@ percent-encoding = "2"
 subtle = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 arc-swap = "1"
+# The in-memory npm document cache's eviction order (src/npm_document_cache.rs).
+lru = "0.16"
 memchr = "2"
 # The boundary of a NuGet push form, parsed as the multipart parser behind axum parses it (#1210).
 multer = "3"

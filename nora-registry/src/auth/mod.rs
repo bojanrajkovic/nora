@@ -3849,6 +3849,9 @@ Jd74nq6dNCjpWG4drIsyhqX+
             package_fills: crate::proxy_coalesce::InflightMap::new(),
             manifest_flights: crate::proxy_coalesce::InflightMap::new(),
             manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
+            npm_documents: std::sync::Arc::new(crate::npm_document_cache::DocumentCache::new(
+                crate::npm_document_cache::DEFAULT_BUDGET_BYTES,
+            )),
             digest_store: ctx.state.digest_store.clone(),
             signer: ctx.state.signer.clone(),
             leak_finders: ctx.state.leak_finders.clone(),

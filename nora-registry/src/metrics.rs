@@ -195,6 +195,28 @@ pub static PROXY_COALESCED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("failed to create PROXY_COALESCED_TOTAL metric at startup")
 });
 
+/// npm metadata requests on the cached-copy path, by what the in-memory document cache did:
+/// `hit` answered from it, `miss` built the body (and kept it when it could), `bypass` was not
+/// cached: an internal package, or no hash pin to check an entry against (no stored copy yet, or
+/// one written before pins).
+pub static NPM_DOCUMENT_CACHE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "nora_npm_document_cache_total",
+        "npm metadata requests by in-memory document cache result",
+        &["result"]
+    )
+    .expect("failed to create NPM_DOCUMENT_CACHE_TOTAL metric at startup")
+});
+
+/// Bytes of response bodies the in-memory npm document cache holds.
+pub static NPM_DOCUMENT_CACHE_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "nora_npm_document_cache_bytes",
+        "Bytes of npm metadata bodies held by the in-memory document cache"
+    )
+    .expect("failed to create NPM_DOCUMENT_CACHE_BYTES metric at startup")
+});
+
 /// Current number of in-flight single-flight leaders (distinct keys being
 /// fetched right now). A flat zero under load means coalescing is not engaging;
 /// a monotonic climb signals a guard leak (#595).

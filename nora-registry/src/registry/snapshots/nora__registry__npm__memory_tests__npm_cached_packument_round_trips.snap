@@ -2,5 +2,7 @@
 source: nora-registry/src/registry/npm_memory_tests.rs
 expression: "seen.join(\"\\n\")"
 ---
-full: {"get": 4, "list": 1, "stat": 1}
-install-v1: {"get": 4, "list": 1, "stat": 1}
+full built: {"get": 4, "list": 1, "pin": 2, "stat": 1}
+full kept: {"get": 2, "list": 1, "pin": 1, "stat": 1}
+install-v1 built: {"get": 4, "list": 1, "pin": 2, "stat": 1}
+install-v1 kept: {"get": 2, "list": 1, "pin": 1, "stat": 1}

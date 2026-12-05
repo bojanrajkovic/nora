@@ -59,6 +59,7 @@ mod log_redact;
 mod metrics;
 mod migrate;
 mod mirror;
+mod npm_document_cache;
 mod openapi;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod process_limits;
@@ -538,6 +539,9 @@ pub struct AppState {
     pub(crate) manifest_flights: proxy_coalesce::InflightMap<registry::docker::ManifestShare>,
     /// Docker tags no upstream has, for `[docker] miss_ttl` seconds (#1192).
     pub(crate) manifest_misses: Arc<registry::docker::MissCache>,
+    /// Served npm metadata documents, shared by every request for them. In-memory and
+    /// rebuildable.
+    pub(crate) npm_documents: Arc<npm_document_cache::DocumentCache>,
     pub digest_store: Arc<digest_quarantine::DigestStore>,
     /// Repository index signer (rpm/deb). `None` = indexes are unsigned.
     pub signer: Option<Arc<signing::RepoSigner>>,
@@ -3920,6 +3924,9 @@ async fn run_server(
         package_fills: proxy_coalesce::InflightMap::new(),
         manifest_flights: proxy_coalesce::InflightMap::new(),
         manifest_misses: Arc::new(registry::docker::MissCache::default()),
+        npm_documents: Arc::new(npm_document_cache::DocumentCache::new(
+            npm_document_cache::DEFAULT_BUDGET_BYTES,
+        )),
         digest_store,
         signer,
         leak_finders,
