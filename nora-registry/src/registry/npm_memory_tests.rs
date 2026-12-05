@@ -308,9 +308,9 @@ fn a_cached_packument_is_served_within_three_times_its_size() {
     );
 }
 
-/// The storage round-trips of a request for a cached packument, full and abbreviated: no more
-/// than before #1305 for the request that builds the body, and no read of the document for the
-/// one answered from the body kept.
+/// The storage round-trips of a request for a cached packument, full and abbreviated. The
+/// request that builds the body makes the reads it made before #1305, plus two pin lookups for
+/// the document cache; the one answered from the body kept does not read the document.
 #[test]
 fn a_cached_packument_costs_the_same_round_trips() {
     let rt = runtime();

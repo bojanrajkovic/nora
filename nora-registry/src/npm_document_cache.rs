@@ -18,6 +18,13 @@
 //! A body larger than an eighth of the budget is not kept, so one huge packument cannot push
 //! out the many small ones a lockfile names.
 //!
+//! A hit does not read the stored object, so it does not hash it again. This is a narrow
+//! exception to the read-path invariant in `storage::Storage::get_pinned` (#582): what a hit
+//! sends was built from bytes verified when they were read, and is held only in memory.
+//! Bit rot or tampering of the stored file after that read is not seen until the entry ends,
+//! when the copy's TTL passes or its pin changes. Internal packages, whose copies never pass
+//! their TTL, are not cached.
+//!
 //! The body is built where it always was, on the request that read the copy; the cache only
 //! keeps it. Requests that miss at the same moment each build their own, until one is kept.
 
