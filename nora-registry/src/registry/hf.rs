@@ -1268,7 +1268,7 @@ mod checked {
     use super::{Chunks, Fill};
     use axum::body::Bytes;
     use futures::StreamExt;
-    use nora_registry::verified::{stream_sealed, VerifiedByteStream, VerifyingStream};
+    use nora_registry::verified::{stream_sealed, VerifiedByteStream};
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
@@ -1290,52 +1290,6 @@ mod checked {
     // `stream_body` sole sink.
     impl stream_sealed::Sealed for FillStream {}
     impl VerifiedByteStream for FillStream {}
-
-    /// A cached copy read through its pin check. A copy that fails the check — tampered, or
-    /// torn by a power cut after it was committed — is dropped, so the next download fetches
-    /// the file again instead of failing the same way forever. A read error is not a failed
-    /// check and drops nothing. Built only by [`healing`].
-    pub(super) struct Healing {
-        inner: VerifyingStream,
-        drop_on_mismatch: Option<(
-            crate::storage::Storage,
-            std::sync::Arc<crate::repo_index::RepoIndex>,
-            String,
-            crate::cache_writes::CacheWrites,
-        )>,
-    }
-
-    pub(super) fn healing(
-        inner: VerifyingStream,
-        storage: crate::storage::Storage,
-        index: std::sync::Arc<crate::repo_index::RepoIndex>,
-        key: String,
-        writes: crate::cache_writes::CacheWrites,
-    ) -> Healing {
-        Healing {
-            inner,
-            drop_on_mismatch: Some((storage, index, key, writes)),
-        }
-    }
-
-    impl futures::Stream for Healing {
-        type Item = Result<Bytes, std::io::Error>;
-
-        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            let next = Pin::new(&mut self.inner).poll_next(cx);
-            if let Poll::Ready(Some(Err(e))) = &next {
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    if let Some((storage, index, key, writes)) = self.drop_on_mismatch.take() {
-                        super::drop_bad_copy(storage, index, key, &writes);
-                    }
-                }
-            }
-            next
-        }
-    }
-
-    impl stream_sealed::Sealed for Healing {}
-    impl VerifiedByteStream for Healing {}
 
     pub(super) fn fill_stream(chunks: Chunks, fill: Fill) -> FillStream {
         struct Through {
@@ -1385,26 +1339,6 @@ mod checked {
             },
         )))
     }
-}
-
-/// Deletes a cached copy that failed its pin, in a task of its own.
-fn drop_bad_copy(
-    storage: Storage,
-    index: std::sync::Arc<crate::repo_index::RepoIndex>,
-    key: String,
-    writes: &crate::cache_writes::CacheWrites,
-) {
-    writes.spawn("hf", async move {
-        match storage.delete(&key).await {
-            Ok(()) => {
-                index.invalidate("hf");
-                tracing::warn!(registry = "hf", key = %key, "cached copy failed its pin; dropped")
-            }
-            Err(e) => {
-                tracing::warn!(registry = "hf", key = %key, error = %e, "cached copy failed its pin; drop failed")
-            }
-        }
-    });
 }
 
 /// Commits a verified fill under its key, pinned to its sha256, in a task of its own: the
@@ -1536,13 +1470,15 @@ async fn cached_response(
     }
     let verified = verify_while_streaming(reader, Some(pin), key.to_string());
     response
-        .body(stream_body(checked::healing(
-            verified,
-            state.storage.clone(),
-            std::sync::Arc::clone(&state.repo_index),
-            key.to_string(),
-            state.cache_writes.clone(),
-        )))
+        .body(stream_body(crate::registry::healing(verified, {
+            let (state, key) = (state.clone(), key.to_string());
+            move || {
+                let writes = state.cache_writes.clone();
+                writes.spawn("hf", async move {
+                    crate::registry::drop_bad_copy(&state, "hf", &key).await
+                });
+            }
+        })))
         .ok()
 }
 
