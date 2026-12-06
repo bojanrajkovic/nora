@@ -555,7 +555,7 @@ async fn download_archive(
             }
             match crate::registry::check_sidecar(&state.storage, &key, &data).await {
                 crate::registry::Sidecar::Holds => Some(data),
-                crate::registry::Sidecar::Differs { .. } => {
+                crate::registry::Sidecar::Differs => {
                     tracing::error!(package, version, "pub archive integrity check failed");
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }

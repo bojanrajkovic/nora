@@ -290,6 +290,76 @@ fn a_cached_packument_is_served_within_three_times_its_size() {
     );
 }
 
+/// A request for a cached tarball, its body read frame by frame and dropped, as a socket sends it:
+/// the status, the length and the SHA-256 of what arrived.
+async fn drain_tarball(ctx: &TestContext, uri: &str) -> (StatusCode, u64, String) {
+    use http_body_util::BodyExt;
+    let resp = send_with_headers(&ctx.app, Method::GET, uri, vec![], "").await;
+    let status = resp.status();
+    let mut body = resp.into_body();
+    let mut hasher = sha2::Sha256::new();
+    let mut len = 0u64;
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.expect("the body arrives whole").into_data() {
+            len += data.len() as u64;
+            hasher.update(&data);
+        }
+    }
+    (status, len, hex::encode(hasher.finalize()))
+}
+
+/// The peak of one request for a cached 16 MB tarball stays under an eighth of the tarball, on the
+/// local store and on an object store: a hit streams the copy and checks it against its pin as
+/// it goes, so what a request holds does not grow with the tarball.
+#[test]
+fn a_cached_tarball_is_served_within_a_fixed_bound() {
+    let tarball: Vec<u8> = (0..LARGE).map(|i| (i % 251) as u8).collect();
+    let size = tarball.len() as u64;
+    let digest = hex_digest(&tarball);
+    let key = format!("npm/{PACKAGE}/tarballs/{PACKAGE}-1.0.0.tgz");
+    let uri = format!("/npm/{PACKAGE}/-/{PACKAGE}-1.0.0.tgz");
+    let mut over = Vec::new();
+    for store in [Store::Local, Store::Object] {
+        let rt = runtime();
+        let ctx = rt.block_on(async { context(store) });
+        rt.block_on(async {
+            let storage = &ctx.state.storage;
+            storage.put(&key, &tarball).await.unwrap();
+            let sidecar = format!("{key}.sha256");
+            storage.put(&sidecar, digest.as_bytes()).await.unwrap();
+        });
+        let served = (StatusCode::OK, size, digest.clone());
+        assert_eq!(rt.block_on(drain_tarball(&ctx, &uri)), served, "{store:?}");
+        let mut got = None;
+        let info = allocation_counter::measure(|| {
+            got = Some(rt.block_on(drain_tarball(&ctx, &uri)));
+        });
+        assert_eq!(got.unwrap(), served, "{store:?}");
+        if matches!(store, Store::Local) {
+            // The frames read from the file ran on this thread: the measure saw them.
+            assert!(
+                info.bytes_total >= size,
+                "{} bytes allocated",
+                info.bytes_total
+            );
+        }
+        let line = format!(
+            "{store:?} tarball {size} B, peak {} B = {:.3}x",
+            info.bytes_max,
+            info.bytes_max as f64 / size as f64
+        );
+        eprintln!("{line}");
+        if info.bytes_max > size / 8 {
+            over.push(line);
+        }
+    }
+    assert!(
+        over.is_empty(),
+        "one request held more than an eighth of the tarball:\n{}",
+        over.join("\n")
+    );
+}
+
 /// The storage round-trips of a request for a cached packument, full and abbreviated: no more
 /// than before #1305.
 #[test]
