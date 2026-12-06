@@ -714,6 +714,7 @@ async fn handle_request(
             }
         }
 
+        let name = package_name.clone();
         state.metrics.record_download("npm");
         state.metrics.record_cache_hit("npm");
         state.activity.push(ActivityEntry::new(
@@ -741,9 +742,23 @@ async fn handle_request(
                 return resp;
             }
         }
-        let body = nora_registry::verified::stream_body(
-            nora_registry::verified::verify_while_streaming(reader, expected, key.clone()),
-        );
+        let verified =
+            nora_registry::verified::verify_while_streaming(reader, expected, key.clone());
+        // A proxied copy that fails its check is dropped, so the next request fetches it again.
+        // A copy NORA owns has nowhere else to come from and is kept.
+        let body = if !internal && state.config.npm.route(&path).is_some() {
+            let (state, key) = (state.clone(), key.clone());
+            nora_registry::verified::stream_body(crate::registry::healing(verified, move || {
+                let writes = state.cache_writes.clone();
+                writes.spawn("npm", async move {
+                    if matches!(published_state(&state.storage, &name).await, Published::No) {
+                        crate::registry::drop_bad_copy(&state, "npm", &key).await;
+                    }
+                });
+            }))
+        } else {
+            nora_registry::verified::stream_body(verified)
+        };
         return (
             [
                 (
@@ -12703,6 +12718,46 @@ mod streamed_cache_hit {
         assert!(
             !(status == StatusCode::OK && body.as_deref() == Some(b"CHANGD")),
             "{status} served the changed bytes whole"
+        );
+    }
+
+    /// A proxied copy that fails its check is dropped, so the next request fetches the tarball
+    /// again instead of failing the same way forever.
+    #[tokio::test]
+    async fn a_proxied_copy_that_fails_its_check_is_fetched_again() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let up = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM".to_vec()))
+            .mount(&up)
+            .await;
+        super::mount_listing(&up, "pkg", &[("1.0.0", "pkg/-/pkg-1.0.0.tgz")]).await;
+        let uri = up.uri();
+        let ctx = create_test_context_with_config(move |cfg| cfg.npm.proxy = Some(uri));
+        cache(&ctx, b"CACHED", sha256(b"CACHED").as_bytes()).await;
+        std::fs::write(ctx._tempdir.path().join(KEY), b"CHANGD").unwrap();
+        let (_, body) = get(&ctx).await;
+        assert_eq!(body, None, "the changed copy arrived whole");
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(
+            get(&ctx).await,
+            (StatusCode::OK, Some(b"UPSTREAM".to_vec()))
+        );
+    }
+
+    /// A copy NORA owns has nowhere else to come from: it is kept for the operator to look at.
+    #[tokio::test]
+    async fn an_own_copy_that_fails_its_check_is_kept() {
+        let ctx = create_test_context();
+        cache(&ctx, b"CACHED", sha256(b"CACHED").as_bytes()).await;
+        std::fs::write(ctx._tempdir.path().join(KEY), b"CHANGD").unwrap();
+        let (_, body) = get(&ctx).await;
+        assert_eq!(body, None, "the changed copy arrived whole");
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            ctx.state.storage.stat(KEY).await.is_some(),
+            "the copy was dropped"
         );
     }
 
