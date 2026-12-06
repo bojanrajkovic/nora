@@ -466,7 +466,7 @@ pub(crate) enum Sidecar {
     /// sidecar write failed): nothing contradicts the copy.
     Holds,
     /// It names other bytes: the copy is not the one cached.
-    Differs { expected: String, computed: String },
+    Differs,
     /// The store could not read it: the copy cannot be checked, and is not served unchecked. A
     /// copy NORA owns is unavailable; a proxied one is fetched again, as on a cache miss.
     Unreadable(crate::storage::StorageError),
@@ -475,18 +475,24 @@ pub(crate) enum Sidecar {
 /// Check the cached copy `data` of `key` against the `.sha256` sidecar written beside it.
 pub(crate) async fn check_sidecar(storage: &crate::Storage, key: &str, data: &[u8]) -> Sidecar {
     use sha2::Digest;
-    match storage.get(&format!("{key}.sha256")).await {
-        Ok(stored) => {
-            let computed = hex::encode(sha2::Sha256::digest(data));
-            let expected = String::from_utf8_lossy(&stored).into_owned();
-            if computed == expected {
-                Sidecar::Holds
-            } else {
-                Sidecar::Differs { expected, computed }
-            }
-        }
-        Err(crate::storage::StorageError::NotFound) => Sidecar::Holds,
+    match sidecar_sha256(storage, key).await {
+        Ok(Some(expected)) if hex::encode(sha2::Sha256::digest(data)) == expected => Sidecar::Holds,
+        Ok(Some(_)) => Sidecar::Differs,
+        Ok(None) => Sidecar::Holds,
         Err(e) => Sidecar::Unreadable(e),
+    }
+}
+
+/// The SHA-256 that the `.sha256` sidecar beside `key` names, or `None` if no sidecar was
+/// written.
+pub(crate) async fn sidecar_sha256(
+    storage: &crate::Storage,
+    key: &str,
+) -> Result<Option<String>, crate::storage::StorageError> {
+    match storage.get(&format!("{key}.sha256")).await {
+        Ok(stored) => Ok(Some(String::from_utf8_lossy(&stored).into_owned())),
+        Err(crate::storage::StorageError::NotFound) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -1333,10 +1339,15 @@ impl Drop for TempFileGuard {
 /// sha256 of a file's contents, read in 256 KiB chunks — used to hash a
 /// streamed upload without ever holding the body in memory.
 pub(crate) async fn sha256_of_file(path: &std::path::Path) -> std::io::Result<String> {
+    let file = tokio::fs::File::open(path).await?;
+    sha256_of_reader(tokio::io::BufReader::new(file)).await
+}
+
+pub(crate) async fn sha256_of_reader(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<String> {
     use sha2::Digest;
     use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path).await?;
-    let mut reader = tokio::io::BufReader::new(file);
     let mut hasher = sha2::Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {

@@ -1657,10 +1657,14 @@ async fn an_internal_package_whose_copy_fails_its_integrity_check_is_500_in_ever
             .await
             .unwrap();
     }
-    // The project listing names its files from the store's listing and reads no copy of them.
+    // The project listing names its files from the store's listing and reads no copy of them. An
+    // npm tarball is streamed and checked as it goes: a changed copy starts as a 200 and its body
+    // is cut short (`streamed_cache_hit` in npm.rs).
     let reads_its_copy: Vec<(&str, &str)> = INTERNAL_STORED
         .into_iter()
-        .filter(|(path, _)| *path != "/simple/internalpkg/")
+        .filter(|(path, _)| {
+            *path != "/simple/internalpkg/" && *path != "/npm/internalpkg/-/internalpkg-1.0.0.tgz"
+        })
         .collect();
     let mut wrong = not_500(&ctx, &outage, &reads_its_copy).await;
     let asked = upstream_paths(&upstream).await;
