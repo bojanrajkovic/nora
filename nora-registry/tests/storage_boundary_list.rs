@@ -22,6 +22,7 @@ const READS: &[&str] = &[
     "backend_name",
     "pin",
     "conditional_create",
+    "fingerprint",
 ];
 
 fn is_test_only(attrs: &[syn::Attribute]) -> bool {

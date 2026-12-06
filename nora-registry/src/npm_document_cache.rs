@@ -9,10 +9,14 @@
 //! lockfile at once held one set of copies per job.
 //!
 //! This cache keeps the finished body, once per storage key and form. An entry is valid only
-//! while the storage backend's hash pin for the key is the one recorded with it: every write
-//! to the key changes the pin, whoever makes it, so no writer has to remember to evict. Reading
-//! a pin costs the local backend a map lookup and S3 a HEAD request; an object without a pin
-//! (written before pins) is not cached.
+//! while the key's fingerprint (`storage::Storage::fingerprint`) matches the one recorded with
+//! the entry. The fingerprint is the hash pin plus metadata the backend reads without the
+//! bytes: the file's inode, ctime and size on the local backend, and the ETag on S3 and GCS.
+//! Every write through NORA changes the pin. A write outside NORA, such as one from another
+//! instance, an edit or a restore, changes the metadata. Either way the fingerprint changes,
+//! so no writer has to remember to evict. Reading a fingerprint takes a map lookup and a
+//! `stat` on the local backend, and a HEAD request on S3. The cache skips objects without a
+//! pin (written before pins) and objects on stores that send no ETag.
 //!
 //! The cache holds at most `budget` bytes of bodies and drops the least recently used first.
 //! A body larger than an eighth of the budget is not kept, so one huge packument cannot push
@@ -21,9 +25,9 @@
 //! A hit does not read the stored object, so it does not hash it again. This is a narrow
 //! exception to the read-path invariant in `storage::Storage::get_pinned` (#582): what a hit
 //! sends was built from bytes verified when they were read, and is held only in memory.
-//! Bit rot or tampering of the stored file after that read is not seen until the entry ends,
-//! when the copy's TTL passes or its pin changes. Internal packages, whose copies never pass
-//! their TTL, are not cached.
+//! Damage below the filesystem, such as bit rot, doesn't change the fingerprint. The cache
+//! keeps serving the old body until the copy's TTL passes and NORA reads and verifies the copy
+//! again. Internal packages, whose copies never pass their TTL, are not cached.
 //!
 //! The body is built where it always was, on the request that read the copy; the cache only
 //! keeps it. Requests that miss at the same moment wait on the first one through `flights`
@@ -54,7 +58,7 @@ pub(crate) struct Served {
 }
 
 struct Entry {
-    pin: String,
+    fingerprint: String,
     served: Served,
 }
 
@@ -83,13 +87,13 @@ impl DocumentCache {
         }
     }
 
-    /// The body kept for `key` in `form`, when it was built from the bytes `pin` names. An
+    /// The body kept for `key` in `form`, when it was built from the bytes `fingerprint` names. An
     /// entry built from other bytes is dropped.
-    pub(crate) fn get(&self, key: &str, form: Form, pin: &str) -> Option<Served> {
+    pub(crate) fn get(&self, key: &str, form: Form, fingerprint: &str) -> Option<Served> {
         let mut entries = self.entries.lock();
         let map_key = (key.to_string(), form);
         match entries.map.get(&map_key) {
-            Some(entry) if entry.pin == pin => return Some(entry.served.clone()),
+            Some(entry) if entry.fingerprint == fingerprint => return Some(entry.served.clone()),
             Some(_) => {}
             None => return None,
         }
@@ -100,9 +104,9 @@ impl DocumentCache {
         None
     }
 
-    /// Keep `served`, built from the bytes `pin` names, evicting the least recently used
+    /// Keep `served`, built from the bytes `fingerprint` names, evicting the least recently used
     /// entries until it fits. A body over an eighth of the budget is not kept.
-    pub(crate) fn insert(&self, key: &str, form: Form, pin: &str, served: Served) {
+    pub(crate) fn insert(&self, key: &str, form: Form, fingerprint: &str, served: Served) {
         let size = served.body.len();
         if size > self.budget / 8 {
             return;
@@ -111,7 +115,7 @@ impl DocumentCache {
         let replaced = entries.map.put(
             (key.to_string(), form),
             Entry {
-                pin: pin.to_string(),
+                fingerprint: fingerprint.to_string(),
                 served,
             },
         );
@@ -164,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hit_needs_the_same_pin() {
+    fn a_hit_needs_the_same_fingerprint() {
         let cache = DocumentCache::new(1024);
         cache.insert(
             "npm/a/upstream/packument.json",
@@ -179,7 +183,7 @@ mod tests {
         assert!(cache
             .get("npm/a/upstream/packument.json", Form::Abbreviated, "p1")
             .is_none());
-        // Another pin means the stored bytes changed: the entry is dropped, not served.
+        // Another fingerprint means the stored bytes changed: the entry is dropped, not served.
         assert!(cache
             .get("npm/a/upstream/packument.json", Form::Full, "p2")
             .is_none());

@@ -2590,16 +2590,16 @@ enum CachedDocument {
     /// The body [`upstream_metadata`] would build for the stored copy, which is still trusted
     /// and fresh.
     Hit(crate::npm_document_cache::Served),
-    /// No usable entry. `pin` names the stored bytes as they were before the body was read: the
-    /// body built from that read is kept under it.
-    Miss { pin: String },
-    /// Not cached: an internal package, or no stored copy with a hash pin to check an entry
+    /// No usable entry. `fingerprint` names the stored bytes as they were before the body was
+    /// read: the body built from that read is kept under it.
+    Miss { fingerprint: String },
+    /// Not cached: an internal package, or no stored copy with a fingerprint to check an entry
     /// against.
     Bypass { internal: bool },
 }
 
-/// Look up `cache_key` in the document cache. It reads no body: a hit costs the pin, the trust
-/// check and the freshness check that the path without the cache also makes.
+/// Look up `cache_key` in the document cache. It reads no body: a hit costs the fingerprint,
+/// the trust check and the freshness check that the path without the cache also makes.
 ///
 /// An internal package is never cached. Its copy is never revalidated, so an entry would
 /// outlive a store that can no longer read or verify the copy, which must answer 503 or 500.
@@ -2615,18 +2615,18 @@ async fn cached_document(
     use crate::metrics::NPM_DOCUMENT_CACHE_TOTAL;
 
     let internal = is_internal(state, name);
-    let pin = match internal {
+    let fingerprint = match internal {
         true => None,
-        false => state.storage.pin(cache_key).await,
+        false => state.storage.fingerprint(cache_key).await,
     };
-    let Some(pin) = pin else {
+    let Some(fingerprint) = fingerprint else {
         NPM_DOCUMENT_CACHE_TOTAL
             .with_label_values(&["bypass"])
             .inc();
         return CachedDocument::Bypass { internal };
     };
     let form = document_form(headers, document);
-    if let Some(served) = state.npm_documents.get(cache_key, form, &pin) {
+    if let Some(served) = state.npm_documents.get(cache_key, form, &fingerprint) {
         // A copy whose trust can't be told is a miss: the read path reports why.
         if matches!(
             cached_copy_trusted(state, path, cache_key, name, None).await,
@@ -2638,30 +2638,34 @@ async fn cached_document(
         }
     }
     NPM_DOCUMENT_CACHE_TOTAL.with_label_values(&["miss"]).inc();
-    CachedDocument::Miss { pin }
+    CachedDocument::Miss { fingerprint }
 }
 
-/// Keep a body [`upstream_metadata`] built from a copy it serves as it is, under the pin read
-/// before that copy was. A write since then leaves a different pin, and the body is not kept.
+/// Keep a body [`upstream_metadata`] built from a copy it serves as it is, under the
+/// fingerprint read before that copy was. A write since then leaves a different fingerprint,
+/// and the body is not kept.
 async fn keep_document(
     state: &AppState,
     headers: &HeaderMap,
     cache_key: &str,
     document: Document,
-    pin: &str,
+    fingerprint: &str,
     body: &Bytes,
     content_type: &'static str,
 ) {
-    if state.storage.pin(cache_key).await.as_deref() != Some(pin) {
+    if state.storage.fingerprint(cache_key).await.as_deref() != Some(fingerprint) {
         return;
     }
     let served = crate::npm_document_cache::Served {
         body: body.clone(),
         content_type,
     };
-    state
-        .npm_documents
-        .insert(cache_key, document_form(headers, document), pin, served);
+    state.npm_documents.insert(
+        cache_key,
+        document_form(headers, document),
+        fingerprint,
+        served,
+    );
 }
 
 /// The `Cache-Control` of a metadata response served fresh ([`served_metadata_response`]).
@@ -2687,17 +2691,26 @@ async fn upstream_metadata(
     document: Document,
 ) -> Response {
     // Asked before any read: a body built from the read below is newer than or the same as the
-    // bytes this pin names, so it is never kept under a pin of bytes it was not built from.
-    let (pin, internal) =
+    // bytes this fingerprint names, so it is never kept under the fingerprint of other bytes.
+    let (fingerprint, internal) =
         match cached_document(state, headers, path, name, cache_key, document).await {
             CachedDocument::Hit(served) => {
                 return served_metadata_response(served.body, served.content_type)
             }
-            CachedDocument::Miss { pin } => (Some(pin), false),
+            CachedDocument::Miss { fingerprint } => (Some(fingerprint), false),
             CachedDocument::Bypass { internal } => (None, internal),
         };
-    let read =
-        || upstream_metadata_read(state, headers, path, name, cache_key, document, pin.clone());
+    let read = || {
+        upstream_metadata_read(
+            state,
+            headers,
+            path,
+            name,
+            cache_key,
+            document,
+            fingerprint.clone(),
+        )
+    };
     if internal || !state.config.server.proxy_coalesce {
         return read().await;
     }
@@ -2775,7 +2788,8 @@ fn shareable_content_type(response: &Response) -> Option<&'static str> {
 }
 
 /// [`upstream_metadata`] after the document cache: read the stored copy, revalidate or fetch
-/// it, and answer. A copy served as it is gets its body kept under `pin`.
+/// it, and answer. When the stored copy is served unchanged, its body is cached under
+/// `fingerprint`.
 async fn upstream_metadata_read(
     state: &AppState,
     headers: &HeaderMap,
@@ -2783,7 +2797,7 @@ async fn upstream_metadata_read(
     name: &str,
     cache_key: &str,
     document: Document,
-    pin: Option<String>,
+    fingerprint: Option<String>,
 ) -> Response {
     let legacy_key = legacy_cache_key(path);
     // The validators are read before the body: a 304 is asked with these, and the body held is
@@ -2837,13 +2851,13 @@ async fn upstream_metadata_read(
                 return StatusCode::NOT_FOUND.into_response();
             };
             let (body, content_type) = metadata_body(headers, document, data);
-            if let Some(pin) = pin.filter(|_| from_key == cache_key) {
+            if let Some(fingerprint) = fingerprint.filter(|_| from_key == cache_key) {
                 keep_document(
                     state,
                     headers,
                     cache_key,
                     document,
-                    &pin,
+                    &fingerprint,
                     &body,
                     content_type,
                 )
@@ -18146,10 +18160,23 @@ mod document_cache {
         (content_type, body_bytes(resp).await)
     }
 
-    /// The bytes on disk under `key`, changed behind the store's back: its pin still names the
-    /// old bytes, so only a request that reads the object can see the change.
-    fn tamper(ctx: &crate::test_helpers::TestContext, key: &str) {
-        std::fs::write(ctx._tempdir.path().join(key), b"{\"tampered\":true}").unwrap();
+    /// Replace the entry for `PACKUMENT` in `form`, under the key's current fingerprint, with a
+    /// body that no read of the stored copy produces. A response with this body came from the
+    /// cache.
+    async fn plant(
+        ctx: &crate::test_helpers::TestContext,
+        form: crate::npm_document_cache::Form,
+    ) -> Bytes {
+        let body = Bytes::from_static(b"{\"planted\":true}");
+        let fingerprint = ctx.state.storage.fingerprint(PACKUMENT).await.unwrap();
+        let served = crate::npm_document_cache::Served {
+            body: body.clone(),
+            content_type: "application/json",
+        };
+        ctx.state
+            .npm_documents
+            .insert(PACKUMENT, form, &fingerprint, served);
+        body
     }
 
     #[tokio::test]
@@ -18163,10 +18190,34 @@ mod document_cache {
         assert_eq!(ctx.state.npm_documents.len(), 1);
         assert_eq!(fetched, built);
 
-        tamper(&ctx, PACKUMENT);
+        let planted = plant(&ctx, crate::npm_document_cache::Form::Full).await;
         let (content_type, served) = get(&ctx, "application/json").await;
         assert_eq!(content_type, "application/json");
-        assert_eq!(served, built, "a hit does not read the stored object");
+        assert_eq!(served, planted, "a hit does not read the stored object");
+    }
+
+    /// A write outside NORA leaves the pin unchanged but changes the file's ctime and size. The
+    /// fingerprint changes with them, so the next request reads the stored copy instead of the
+    /// entry.
+    #[tokio::test]
+    async fn a_write_outside_nora_retires_the_entry() {
+        let server = upstream().await;
+        let ctx = create_test_context_with_config(|cfg| cfg.npm.proxy = Some(server.uri()));
+        get(&ctx, "application/json").await;
+        ctx.state.cache_writes.settled().await;
+        get(&ctx, "application/json").await;
+        let planted = plant(&ctx, crate::npm_document_cache::Form::Full).await;
+
+        // Before Linux 6.13, ctime comes from a coarse clock that ticks every few milliseconds,
+        // so the test sleeps before it writes.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let file = ctx._tempdir.path().join(PACKUMENT);
+        let mut stored = std::fs::read(&file).unwrap();
+        stored.push(b'\n');
+        std::fs::write(&file, stored).unwrap();
+
+        let (_, served) = get(&ctx, "application/json").await;
+        assert_ne!(served, planted);
     }
 
     #[tokio::test]
@@ -18202,15 +18253,23 @@ mod document_cache {
         let (abbreviated_type, abbreviated) = get(&ctx, INSTALL_V1).await;
         assert_eq!(ctx.state.npm_documents.len(), 2);
 
-        tamper(&ctx, PACKUMENT);
-        let (full_type, full_hit) = get(&ctx, "application/json").await;
-        let (short_type, short_hit) = get(&ctx, INSTALL_V1).await;
-        assert_eq!(full_type, "application/json");
-        assert_eq!(full_hit, full);
-        assert_eq!(short_type, abbreviated_type);
-        assert_eq!(short_type, NPM_INSTALL_V1);
-        assert_eq!(short_hit, abbreviated);
-        assert!(!std::str::from_utf8(&short_hit).unwrap().contains("readme"));
+        let fingerprint = ctx.state.storage.fingerprint(PACKUMENT).await.unwrap();
+        let kept = |form| {
+            ctx.state
+                .npm_documents
+                .get(PACKUMENT, form, &fingerprint)
+                .unwrap()
+        };
+        let full_hit = kept(crate::npm_document_cache::Form::Full);
+        let short_hit = kept(crate::npm_document_cache::Form::Abbreviated);
+        assert_eq!(full_hit.content_type, "application/json");
+        assert_eq!(full_hit.body, full);
+        assert_eq!(abbreviated_type, NPM_INSTALL_V1);
+        assert_eq!(short_hit.content_type, abbreviated_type);
+        assert_eq!(short_hit.body, abbreviated);
+        assert!(!std::str::from_utf8(&short_hit.body)
+            .unwrap()
+            .contains("readme"));
     }
 
     #[tokio::test]

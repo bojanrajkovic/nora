@@ -496,6 +496,27 @@ fn pin_attributes(sha256: &str) -> Attributes {
     .collect()
 }
 
+impl ObjectStorage {
+    /// The `HEAD` result for `key`, with the object's attributes. A key with `@` falls back
+    /// to the legacy `_at_` encoding.
+    async fn head_with_attributes(&self, key: &str) -> Option<object_store::GetResult> {
+        let head = || GetOptions {
+            head: true,
+            ..Default::default()
+        };
+        let path = Path::from(encode_object_key(key));
+        match self.store.get_opts(&path, head()).await {
+            Ok(r) => Some(r),
+            Err(_) if key.contains('@') => {
+                // Fallback: try legacy _at_ encoding for pre-#534 data.
+                let legacy_path = Path::from(encode_object_key_legacy(key));
+                self.store.get_opts(&legacy_path, head()).await.ok()
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 fn read_pin(attributes: &Attributes) -> Option<String> {
     attributes
         .get(&pin_attribute())
@@ -603,21 +624,17 @@ impl StorageBackend for ObjectStorage {
     }
 
     async fn pin(&self, key: &str) -> Option<String> {
-        let head = || GetOptions {
-            head: true,
-            ..Default::default()
-        };
-        let path = Path::from(encode_object_key(key));
-        let result = match self.store.get_opts(&path, head()).await {
-            Ok(r) => r,
-            Err(_) if key.contains('@') => {
-                // Fallback: try legacy _at_ encoding for pre-#534 data.
-                let legacy_path = Path::from(encode_object_key_legacy(key));
-                self.store.get_opts(&legacy_path, head()).await.ok()?
-            }
-            Err(_) => return None,
-        };
-        read_pin(&result.attributes)
+        read_pin(&self.head_with_attributes(key).await?.attributes)
+    }
+
+    /// The pin and the ETag, from the same `HEAD` request that `pin` sends. An overwrite
+    /// outside NORA that copies the pin attribute still changes the ETag. `None` on a store
+    /// that omits ETags, as some S3-compatible stores do.
+    async fn fingerprint(&self, key: &str) -> Option<String> {
+        let result = self.head_with_attributes(key).await?;
+        let pin = read_pin(&result.attributes)?;
+        let e_tag = result.meta.e_tag?;
+        Some(format!("{pin}:{e_tag}"))
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
@@ -1034,6 +1051,48 @@ mod tests {
         assert!(
             object.stat(key).await.is_none(),
             "deleted under the legacy encoding"
+        );
+    }
+
+    /// An overwrite that copies NORA's pin attribute, as a metadata-preserving copy does,
+    /// leaves the pin unchanged but changes the ETag, and with it the fingerprint.
+    #[tokio::test]
+    async fn an_overwrite_keeping_the_pin_changes_the_fingerprint() {
+        let object = ObjectStorage::in_memory();
+        let key = "npm/pkg/upstream/packument.json";
+        let sha = hex::encode(sha2::Sha256::digest(b"{}"));
+        object.put(key, b"{}", &sha).await.unwrap();
+
+        let before = object
+            .fingerprint(key)
+            .await
+            .expect("a pinned object has a fingerprint");
+        assert_eq!(
+            object.fingerprint(key).await.as_deref(),
+            Some(before.as_str())
+        );
+
+        object
+            .store()
+            .put_opts(
+                &Path::from(encode_object_key(key)),
+                object_store::PutPayload::from_static(b"[]"),
+                object_store::PutOptions {
+                    attributes: pin_attributes(&sha),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(object.pin(key).await.as_deref(), Some(sha.as_str()));
+        let after = object.fingerprint(key).await.expect("still pinned");
+        assert_ne!(before, after);
+
+        assert_eq!(
+            object
+                .fingerprint("npm/absent/upstream/packument.json")
+                .await,
+            None
         );
     }
 

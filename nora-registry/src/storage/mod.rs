@@ -288,6 +288,13 @@ pub trait StorageBackend: Send + Sync {
     async fn get(&self, key: &str) -> Result<(Bytes, Option<String>)>;
     /// The recorded pin for `key` without reading the bytes.
     async fn pin(&self, key: &str) -> Option<String>;
+    /// A token, read without the bytes, that changes whenever the bytes stored under `key`
+    /// change. A write outside NORA leaves the pin unchanged, so the token is the pin plus
+    /// metadata that such a write changes. `None` when the pin or that metadata is missing.
+    /// The default is the pin alone.
+    async fn fingerprint(&self, key: &str) -> Option<String> {
+        self.pin(key).await
+    }
     async fn delete(&self, key: &str) -> Result<()>;
     async fn list(&self, prefix: &str) -> Result<Vec<String>>;
     async fn stat(&self, key: &str) -> Option<FileMeta>;
@@ -838,6 +845,23 @@ impl Storage {
             .with_label_values(&["pin", if pin.is_some() { "ok" } else { "miss" }])
             .inc();
         pin
+    }
+
+    /// A token that changes whenever the bytes stored under `key` change, read without the
+    /// bytes (see [`StorageBackend::fingerprint`]). `None` when the object is absent or carries
+    /// no pin, or when an object store sends no ETag.
+    pub async fn fingerprint(&self, key: &str) -> Option<String> {
+        if validate_storage_key(key).is_err() {
+            return None;
+        }
+        let fingerprint = self.inner.fingerprint(key).await;
+        STORAGE_OPERATIONS
+            .with_label_values(&[
+                "fingerprint",
+                if fingerprint.is_some() { "ok" } else { "miss" },
+            ])
+            .inc();
+        fingerprint
     }
 
     /// Operator recovery for an artifact whose hash pin no longer matches its
@@ -2032,6 +2056,7 @@ mod tests {
     const KEY_METHODS: &[&str] = &[
         "copy",
         "delete",
+        "fingerprint",
         "get",
         "get_range",
         "get_reader",
@@ -2097,6 +2122,7 @@ mod tests {
                     ("stat", s.stat(key).await.is_none()),
                     ("stat_exact", s.stat_exact(key).await.is_none()),
                     ("pin", s.pin(key).await.is_none()),
+                    ("fingerprint", s.fingerprint(key).await.is_none()),
                 ];
                 for (method, ok) in checks {
                     assert!(ok, "{b} {method} {key}");
