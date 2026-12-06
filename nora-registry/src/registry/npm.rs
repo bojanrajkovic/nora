@@ -624,39 +624,32 @@ async fn handle_request(
     }
 
     // --- Cache hit path ---
-    // get_verified discharges the integrity witness at the serve site (compile-time
-    // guarantee — see crate::verified). Both the tarball serve (pinned, Verified arm)
-    // and the metadata serve (unpinned, Unpinned arm) flow the discharged bytes. The
-    // .sha256 sidecar check below stays: it is the integrity check on S3 (storage
-    // pins are local-only).
+    // The copy is streamed, and checked against the SHA-256 it should have as it goes
+    // (verify_while_streaming): a request holds a few frames of a tarball, not all of it, and a
+    // copy that fails the check never arrives whole. That SHA-256 is the storage pin, or the
+    // .sha256 sidecar written with the copy on a store that keeps no pin.
     let (cached, read_failure) = if cache_trusted {
-        crate::registry::cached_read(state.storage.get_verified(&key).await)
+        crate::registry::cached_read(state.storage.get_reader(&key).await)
     } else {
         (None, None)
     };
     let cached = match cached {
-        Some(outcome) => {
-            use nora_registry::verified::{verified_body, GateOutcome};
-            let data = match outcome {
-                GateOutcome::Verified(blob) => verified_body(blob),
-                GateOutcome::Unpinned(blob) => blob.into_inner(),
-            };
-            // Tarball: integrity check against the sidecar written with it.
-            match crate::registry::check_sidecar(&state.storage, &key, &data).await {
-                crate::registry::Sidecar::Holds => Some(data),
-                crate::registry::Sidecar::Differs { expected, computed } => {
+        Some((len, pin, reader)) => {
+            match crate::registry::sidecar_sha256(&state.storage, &key).await {
+                Ok(Some(sidecar)) if pin.as_ref().is_some_and(|pin| *pin != sidecar) => {
                     tracing::error!(
                         key = %key,
-                        expected = %expected,
-                        computed = %computed,
+                        expected = %sidecar,
+                        pin = ?pin,
                         "SECURITY: npm tarball integrity check FAILED — possible tampering"
                     );
                     return (StatusCode::INTERNAL_SERVER_ERROR, "Integrity check failed")
                         .into_response();
                 }
+                Ok(sidecar) => Some((len, pin.or(sidecar), reader)),
                 // A copy NORA owns has nowhere else to come from: unavailable, its bytes not sent.
                 // A proxied one is fetched again below and checked as on its first download.
-                crate::registry::Sidecar::Unreadable(e) => {
+                Err(e) => {
                     let own = internal
                         || state.config.npm.route(&path).is_none()
                         || !matches!(
@@ -677,16 +670,48 @@ async fn handle_request(
         }
         None => None,
     };
-    if let Some(data) = cached {
+    if let Some((len, expected, reader)) = cached {
+        let engine = &state.curation().curation_engine;
+        let rt = crate::curation::RegistryType::Npm;
+        let version = tarball_version.as_deref();
+        // A copy with neither a pin nor a sidecar is hashed first when the quarantine or a
+        // curation integrity rule needs its SHA-256, then opened again to be served. The second
+        // read is checked against that hash, so a copy replaced in between never arrives whole.
+        let needs_hash = !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off)
+            || crate::curation::integrity_applies(engine, rt, &package_name, version);
+        let (len, expected, reader) = match expected {
+            None if needs_hash => {
+                let reopened = match crate::registry::sha256_of_reader(reader).await {
+                    Ok(sha256) => state
+                        .storage
+                        .get_reader(&key)
+                        .await
+                        .map(|(len, _, reader)| (len, Some(sha256), reader))
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                };
+                match reopened {
+                    Ok(stored) => stored,
+                    Err(e) => {
+                        tracing::error!(key = %key, error = %e, "npm: failed to hash the cached tarball");
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                }
+            }
+            expected => (len, expected, reader),
+        };
+
         // Curation integrity verification (issue #189)
-        if let Some(response) = crate::curation::verify_integrity(
-            &state.curation().curation_engine,
-            crate::curation::RegistryType::Npm,
-            &package_name,
-            tarball_version.as_deref(),
-            &data,
-        ) {
-            return response;
+        if let Some(sha256) = &expected {
+            if let Some(response) = crate::curation::verify_integrity_by_hash(
+                engine,
+                rt,
+                &package_name,
+                version,
+                &format!("sha256:{sha256}"),
+            ) {
+                return response;
+            }
         }
 
         state.metrics.record_download("npm");
@@ -700,25 +725,41 @@ async fn handle_request(
         state
             .audit
             .log(AuditEntry::new("cache_hit", "proxy", "", "npm", ""));
-        if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-            &state.digest_store,
-            "npm",
-            &data,
-            &q_mode,
-            q_secs,
-            "cache",
-            crate::digest_quarantine::first_seen_seed(
-                state.config.server.trust_upstream_dates,
-                publish_date,
-            ),
-        ) {
-            return resp;
+        if let Some(sha256) = &expected {
+            if let Some(resp) = crate::digest_quarantine::proxy_gate_sha256(
+                &state.digest_store,
+                "npm",
+                sha256,
+                &q_mode,
+                q_secs,
+                "cache",
+                crate::digest_quarantine::first_seen_seed(
+                    state.config.server.trust_upstream_dates,
+                    publish_date,
+                ),
+            ) {
+                return resp;
+            }
         }
-        let mut response = with_content_type(true, data).into_response();
-        response
-            .headers_mut()
-            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        return response;
+        let body = nora_registry::verified::stream_body(
+            nora_registry::verified::verify_while_streaming(reader, expected, key.clone()),
+        );
+        return (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                ),
+                (header::CONTENT_LENGTH, HeaderValue::from(len)),
+                (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+            ],
+            body,
+        )
+            .into_response();
     }
 
     // An internal package whose copy the store could not read is unavailable, not absent.
@@ -12595,6 +12636,103 @@ mod unreadable_sidecar {
                 "upstream {status}"
             );
         }
+    }
+}
+
+/// A cache hit for a tarball streams the copy from the store and checks it as it goes: against its
+/// pin, against the `.sha256` sidecar written with it, and against a curation allowlist that pins
+/// its SHA-256.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod streamed_cache_hit {
+    use crate::config::CurationMode;
+    use crate::test_helpers::{
+        body_bytes, create_test_context, create_test_context_with_config,
+        create_test_context_with_storage_and_config, op_counting_storage, send, TestContext,
+    };
+    use axum::http::{header, Method, StatusCode};
+    use http_body_util::BodyExt;
+    use sha2::Digest;
+
+    const KEY: &str = "npm/pkg/tarballs/pkg-1.0.0.tgz";
+    const URI: &str = "/npm/pkg/-/pkg-1.0.0.tgz";
+
+    async fn cache(ctx: &TestContext, bytes: &[u8], sidecar: &[u8]) {
+        let storage = &ctx.state.storage;
+        storage.put(KEY, bytes).await.unwrap();
+        storage
+            .put(&format!("{KEY}.sha256"), sidecar)
+            .await
+            .unwrap();
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    /// The status, and the body if it arrived whole.
+    async fn get(ctx: &TestContext) -> (StatusCode, Option<Vec<u8>>) {
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        let status = resp.status();
+        let body = resp.into_body().collect().await.ok();
+        (status, body.map(|b| b.to_bytes().to_vec()))
+    }
+
+    #[tokio::test]
+    async fn a_hit_reads_the_copy_as_a_stream() {
+        let (storage, counts) = op_counting_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, |_| {});
+        cache(&ctx, b"CACHED", sha256(b"CACHED").as_bytes()).await;
+        counts.reset();
+        let resp = send(&ctx.app, Method::GET, URI, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_LENGTH], "6");
+        assert_eq!(resp.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(&body_bytes(resp).await[..], b"CACHED");
+        let ops = counts.snapshot();
+        assert_eq!(ops.get("get_reader"), Some(&1), "{ops:?}");
+    }
+
+    /// Bytes that changed on disk after the copy was pinned never reach a client whole.
+    #[tokio::test]
+    async fn a_copy_changed_on_disk_never_arrives_whole() {
+        let ctx = create_test_context();
+        cache(&ctx, b"CACHED", sha256(b"CACHED").as_bytes()).await;
+        std::fs::write(ctx._tempdir.path().join(KEY), b"CHANGD").unwrap();
+        let (status, body) = get(&ctx).await;
+        assert!(
+            !(status == StatusCode::OK && body.as_deref() == Some(b"CHANGD")),
+            "{status} served the changed bytes whole"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_that_names_other_bytes_fails_the_request() {
+        let ctx = create_test_context();
+        cache(&ctx, b"CACHED", sha256(b"OTHER").as_bytes()).await;
+        let (status, body) = get(&ctx).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body.unwrap().windows(6).any(|w| w == b"CACHED"));
+    }
+
+    /// An allowlist entry that pins the tarball's SHA-256 refuses a cached copy with other bytes.
+    #[tokio::test]
+    async fn an_allowlist_pin_refuses_a_cached_copy_with_other_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowlist = dir.path().join("allowlist.json");
+        let entry = serde_json::json!({"registry": "npm", "name": "pkg", "version": "1.0.0",
+            "integrity": format!("sha256:{}", sha256(b"GOOD"))});
+        let doc = serde_json::json!({"version": 1, "entries": [entry]});
+        std::fs::write(&allowlist, doc.to_string()).unwrap();
+        let allowlist = allowlist.to_string_lossy().into_owned();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.curation.mode = CurationMode::Enforce;
+            cfg.curation.allowlist_path = Some(allowlist);
+        });
+        cache(&ctx, b"CACHED", sha256(b"CACHED").as_bytes()).await;
+        let (status, body) = get(&ctx).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.unwrap().windows(6).any(|w| w == b"CACHED"));
     }
 }
 

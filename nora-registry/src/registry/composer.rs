@@ -2084,7 +2084,7 @@ async fn download_dist(
             };
             match crate::registry::check_sidecar(&state.storage, &key, &data).await {
                 crate::registry::Sidecar::Holds => Some(data),
-                crate::registry::Sidecar::Differs { .. } => {
+                crate::registry::Sidecar::Differs => {
                     tracing::error!(
                         registry = REGISTRY,
                         key,
@@ -2377,7 +2377,7 @@ async fn hosted_dist(
     };
     match crate::registry::check_sidecar(&state.storage, &key, &data).await {
         crate::registry::Sidecar::Holds => {}
-        crate::registry::Sidecar::Differs { .. } => {
+        crate::registry::Sidecar::Differs => {
             tracing::error!(
                 registry = REGISTRY,
                 key,
