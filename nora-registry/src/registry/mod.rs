@@ -483,6 +483,61 @@ pub(crate) async fn check_sidecar(storage: &crate::Storage, key: &str, data: &[u
     }
 }
 
+/// A cached copy read through its pin check. When the copy fails the check (tampered, or torn by
+/// a power cut after it was committed), `on_mismatch` runs once, typically to drop the copy so
+/// the next download fetches the file again instead of failing the same way forever. A read error
+/// is not a failed check and runs nothing. Built only by [`healing`].
+pub(crate) struct Healing {
+    inner: nora_registry::verified::VerifyingStream,
+    on_mismatch: Option<Box<dyn FnOnce() + Send>>,
+}
+
+pub(crate) fn healing(
+    inner: nora_registry::verified::VerifyingStream,
+    on_mismatch: impl FnOnce() + Send + 'static,
+) -> Healing {
+    Healing {
+        inner,
+        on_mismatch: Some(Box::new(on_mismatch)),
+    }
+}
+
+impl futures::Stream for Healing {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let next = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        if let std::task::Poll::Ready(Some(Err(e))) = &next {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                if let Some(on_mismatch) = self.on_mismatch.take() {
+                    on_mismatch();
+                }
+            }
+        }
+        next
+    }
+}
+
+impl nora_registry::verified::stream_sealed::Sealed for Healing {}
+impl nora_registry::verified::VerifiedByteStream for Healing {}
+
+/// Delete `key`, a cached copy of `registry` that failed its pin check, so the next download
+/// fetches it again.
+pub(crate) async fn drop_bad_copy(state: &AppState, registry: &'static str, key: &str) {
+    match state.storage.delete(key).await {
+        Ok(()) => {
+            state.repo_index.invalidate(registry);
+            tracing::warn!(registry, key, "cached copy failed its pin; dropped")
+        }
+        Err(e) => {
+            tracing::warn!(registry, key, error = %e, "cached copy failed its pin; drop failed")
+        }
+    }
+}
+
 /// The SHA-256 that the `.sha256` sidecar beside `key` names, or `None` if no sidecar was
 /// written.
 pub(crate) async fn sidecar_sha256(
