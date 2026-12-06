@@ -948,6 +948,23 @@ impl StorageBackend for LocalStorage {
         self.pins.get(key)
     }
 
+    /// The pin plus the file's inode, ctime and size. A write outside NORA leaves the pin
+    /// unchanged. The kernel still sets a new ctime on every change to the file, and a write
+    /// that renames a new file into place also changes the inode.
+    #[cfg(unix)]
+    async fn fingerprint(&self, key: &str) -> Option<String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let pin = self.pins.get(key)?;
+        let meta = fs::metadata(self.key_to_path(key)).await.ok()?;
+        Some(format!(
+            "{pin}:{}:{}.{}:{}",
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.size()
+        ))
+    }
+
     async fn delete(&self, key: &str) -> Result<()> {
         let path = self.key_to_path(key);
         // Body and pin leave as one critical section, as they arrive (#1041, see commit_lock):
@@ -1282,6 +1299,41 @@ mod tests {
         assert_eq!(root(".nora-staging/x/"), None);
         assert_eq!(root("npm/../raw/"), Some(base.to_path_buf()));
         assert_eq!(root("npm//x"), Some(base.to_path_buf()));
+    }
+
+    #[tokio::test]
+    async fn an_outside_write_changes_the_fingerprint_but_not_the_pin() {
+        use sha2::Digest as _;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        let key = "npm/pkg/upstream/packument.json";
+        let sha = hex::encode(sha2::Sha256::digest(b"{}"));
+        storage.put(key, b"{}", &sha).await.unwrap();
+
+        let before = storage
+            .fingerprint(key)
+            .await
+            .expect("a pinned key has a fingerprint");
+        assert_eq!(
+            storage.fingerprint(key).await.as_deref(),
+            Some(before.as_str())
+        );
+
+        // The new bytes are the same size and the file keeps its inode, so only ctime changes.
+        // Before Linux 6.13, ctime comes from a coarse clock that ticks every few milliseconds,
+        // so the test sleeps before it writes.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(dir.path().join(key), b"[]").unwrap();
+        assert_eq!(storage.pin(key).await.as_deref(), Some(sha.as_str()));
+        let after = storage.fingerprint(key).await.expect("still pinned");
+        assert_ne!(before, after);
+
+        assert_eq!(
+            storage
+                .fingerprint("npm/absent/upstream/packument.json")
+                .await,
+            None
+        );
     }
 
     /// Starting the walk at the prefix's directory returns exactly what the full walk did.
