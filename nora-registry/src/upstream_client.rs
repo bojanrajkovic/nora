@@ -677,12 +677,19 @@ pub(crate) async fn refusal_latch(request: Request, next: Next) -> Response {
 /// The answer to a request the guard refused: 502, naming no upstream. Also the answer of
 /// a single-flight waiter that takes its leader's refusal.
 pub(crate) fn refused_response() -> Response {
-    (
+    let mut response = (
         StatusCode::BAD_GATEWAY,
         "upstream refused: an upstream pointed NORA at an address it does not reach\n",
     )
-        .into_response()
+        .into_response();
+    response.extensions_mut().insert(RefusedResponse);
+    response
 }
+
+/// Marks a [`refused_response`], so a single-flight leader that only holds the finished
+/// response can still share the refusal with its waiters.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RefusedResponse;
 
 /// Where the proxies of `nora serve` come from.
 pub(crate) enum ProxySource {

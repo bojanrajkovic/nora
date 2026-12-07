@@ -57,6 +57,16 @@ pub(crate) struct Served {
     pub(crate) content_type: &'static str,
 }
 
+/// What a miss in flight hands the requests waiting on it.
+#[derive(Clone, Debug)]
+pub(crate) enum Shared {
+    /// A fresh metadata answer, which every waiter serves.
+    Served(Served),
+    /// The upstream sent NORA somewhere it doesn't reach. Every waiter answers 502, as the
+    /// revalidation single-flight does, instead of asking the upstream again.
+    Refused,
+}
+
 struct Entry {
     fingerprint: String,
     served: Served,
@@ -72,7 +82,7 @@ pub(crate) struct DocumentCache {
     entries: Mutex<Entries>,
     budget: usize,
     /// Misses in flight, by storage key and form: concurrent misses run the read path once.
-    pub(crate) flights: InflightMap<Served>,
+    pub(crate) flights: InflightMap<Shared>,
 }
 
 impl DocumentCache {

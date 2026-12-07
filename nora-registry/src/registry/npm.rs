@@ -2733,19 +2733,32 @@ async fn upstream_metadata(
         return response;
     }
     match shared {
-        Some(served) => served_metadata_response(served.body, served.content_type),
+        Some(crate::npm_document_cache::Shared::Served(served)) => {
+            served_metadata_response(served.body, served.content_type)
+        }
+        Some(crate::npm_document_cache::Shared::Refused) => {
+            crate::upstream_client::refused_response()
+        }
         // Unreachable: a caller that got no value ran the path and kept its response.
         None => read().await,
     }
 }
 
-/// The body of `response` to share with requests waiting on it, when it is a fresh metadata
-/// answer any of them would get: 200, served with [`METADATA_CACHE_CONTROL`], in a form
-/// [`metadata_body`] produces. A stale copy (`x-nora-stale`), an error or a 404 is not shared.
-/// The response comes back whole either way.
+/// What of `response` to share with requests waiting on it. A fresh metadata answer any of
+/// them would get (200, served with [`METADATA_CACHE_CONTROL`], in a form [`metadata_body`]
+/// produces) is shared whole, and an upstream refusal is shared as a refusal. A stale copy
+/// (`x-nora-stale`), any other error or a 404 is not shared. The response comes back whole
+/// either way.
 async fn shareable_metadata(
     response: Response,
-) -> (Response, Option<crate::npm_document_cache::Served>) {
+) -> (Response, Option<crate::npm_document_cache::Shared>) {
+    if response
+        .extensions()
+        .get::<crate::upstream_client::RefusedResponse>()
+        .is_some()
+    {
+        return (response, Some(crate::npm_document_cache::Shared::Refused));
+    }
     let Some(content_type) = shareable_content_type(&response) else {
         return (response, None);
     };
@@ -2758,7 +2771,7 @@ async fn shareable_metadata(
             };
             (
                 Response::from_parts(parts, axum::body::Body::from(bytes)),
-                Some(served),
+                Some(crate::npm_document_cache::Shared::Served(served)),
             )
         }
         // The body is built in memory; it cannot fail to collect, but if it did there is
