@@ -119,7 +119,7 @@ jobs:
           file ./nora-linux-arm64
 
       - name: Upload binary artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nora-binary-${{ github.run_id }}
           path: |
@@ -165,7 +165,7 @@ jobs:
           touch "${{ runner.temp }}/digests/${digest#sha256:}"
 
       - name: Upload amd64 digest
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digest-amd64-${{ github.run_id }}
           path: ${{ runner.temp }}/digests/*
@@ -304,7 +304,7 @@ jobs:
           touch "${{ runner.temp }}/digests/${digest#sha256:}"
 
       - name: Upload arm64 digest
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digest-arm64-${{ github.run_id }}
           path: ${{ runner.temp }}/digests/*
@@ -600,7 +600,7 @@ jobs:
             --target ./nora-${{ matrix.arch }}.${{ matrix.format }}
 
       - name: Upload package artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nora-pkg-${{ matrix.format }}-${{ matrix.arch }}-${{ github.run_id }}
           path: ./nora-${{ matrix.arch }}.${{ matrix.format }}
@@ -708,7 +708,7 @@ jobs:
           done
 
       - name: Upload SBOMs
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nora-sbom-${{ github.run_id }}
           path: nora-${{ github.ref_name }}.sbom.*.json
